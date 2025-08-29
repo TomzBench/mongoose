@@ -37,6 +37,7 @@ struct mg_mgr {
   struct mg_tcpip_if *ifp;      // Builtin TCP/IP stack only. Interface pointer
   size_t extraconnsize;         // Builtin TCP/IP stack only. Extra space
   MG_SOCKET_TYPE pipe;          // Socketpair end for mg_wakeup()
+  MG_SOCKET_TYPE evfd;          // event fd for mg_notify()
 #if MG_ENABLE_FREERTOS_TCP
   SocketSet_t ss;  // NOTE(lsm): referenced from socket struct
 #endif
@@ -70,6 +71,7 @@ struct mg_connection {
   unsigned is_udp : 1;         // UDP connection
   unsigned is_websocket : 1;   // WebSocket connection
   unsigned is_mqtt5 : 1;       // For MQTT connection, v5 indicator
+  unsigned is_eventfd : 1;     // Special eventfd socket
   unsigned is_hexdumping : 1;  // Hexdump in/out traffic
   unsigned is_draining : 1;    // Send remaining data, then close and free
   unsigned is_closing : 1;     // Close and free the connection immediately
@@ -103,5 +105,7 @@ bool mg_open_listener(struct mg_connection *c, const char *url);
 // Utility functions
 bool mg_wakeup(struct mg_mgr *, unsigned long id, const void *buf, size_t len);
 bool mg_wakeup_init(struct mg_mgr *);
+int mg_notify(MG_SOCKET_TYPE);
+MG_SOCKET_TYPE mg_notify_init(struct mg_mgr *mgr);
 struct mg_timer *mg_timer_add(struct mg_mgr *mgr, uint64_t milliseconds,
                               unsigned flags, void (*fn)(void *), void *arg);

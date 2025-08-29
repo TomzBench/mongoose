@@ -4068,7 +4068,7 @@ void mg_mgr_init(struct mg_mgr *mgr) {
 #elif MG_ENABLE_TCPIP_DRIVER_INIT && defined(MG_TCPIP_DRIVER_INIT)
   MG_TCPIP_DRIVER_INIT(mgr);
 #endif
-  mgr->pipe = MG_INVALID_SOCKET;
+  mgr->evfd = mgr->pipe = MG_INVALID_SOCKET;
   mgr->dnstimeout = 3000;
   mgr->dns4.url = "udp://8.8.8.8:53";
   mgr->dns6.url = "udp://[2001:4860:4860::8888]:53";
@@ -7930,6 +7930,8 @@ struct mg_connection *mg_sntp_connect(struct mg_mgr *mgr, const char *url,
 #ifdef MG_ENABLE_LINES
 #line 1 "src/sock.c"
 #endif
+#include <sys/eventfd.h>
+
 
 
 
@@ -8060,7 +8062,7 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
   }
   MG_VERBOSE(("%lu %ld %d", c->id, n, MG_SOCK_ERR(n)));
   if (MG_SOCK_PENDING(n)) return MG_IO_WAIT;
-  if (MG_SOCK_RESET(n)) return MG_IO_RESET; // MbedTLS, see #1507
+  if (MG_SOCK_RESET(n)) return MG_IO_RESET;  // MbedTLS, see #1507
   if (n <= 0) return MG_IO_ERR;
   return n;
 }
@@ -8182,7 +8184,7 @@ static long recv_raw(struct mg_connection *c, void *buf, size_t len) {
   }
   MG_VERBOSE(("%lu %ld %d", c->id, n, MG_SOCK_ERR(n)));
   if (MG_SOCK_PENDING(n)) return MG_IO_WAIT;
-  if (MG_SOCK_RESET(n)) return MG_IO_RESET; // MbedTLS, see #1507
+  if (MG_SOCK_RESET(n)) return MG_IO_RESET;  // MbedTLS, see #1507
   if (n <= 0) return MG_IO_ERR;
   return n;
 }
@@ -8219,12 +8221,12 @@ static void read_conn(struct mg_connection *c) {
       }
       // there can still be > 16K from last iteration, always mg_tls_recv()
       m = c->is_tls_hs ? (long) MG_IO_WAIT : mg_tls_recv(c, buf, len);
-      if (n == MG_IO_ERR || n == MG_IO_RESET) { // Windows, see #3031
+      if (n == MG_IO_ERR || n == MG_IO_RESET) {  // Windows, see #3031
         if (c->rtls.len == 0 || m < 0) {
           // Close only when we have fully drained both rtls and TLS buffers
           c->is_closing = 1;  // or there's nothing we can do about it.
           m = MG_IO_ERR;
-        } else { // see #2885
+        } else {  // see #2885
           // TLS buffer is capped to max record size, even though, there can
           // be more than one record, give TLS a chance to process them.
         }
@@ -8420,6 +8422,43 @@ static void mg_iotest(struct mg_mgr *mgr, int ms) {
     if (c->fd != MG_INVALID_SOCKET)
       FreeRTOS_FD_CLR(c->fd, mgr->ss,
                       eSELECT_READ | eSELECT_EXCEPT | eSELECT_WRITE);
+  }
+#elif defined ZEPHYR_NATIVE_SIM || MG_ARCH == MG_ARCH_ZEPHYR
+  struct zsock_pollfd sockets[CONFIG_ZVFS_POLL_MAX] = {0};
+  int rc, b = 0, i = 0;
+  for (struct mg_connection *c = mgr->conns;
+       c != NULL && i < ARRAY_SIZE(sockets);  //
+       c = c->next, i++) {
+    c->is_readable = c->is_writable = 0;
+    if (skip_iotest(c) || (!(can_read(c) || can_write(c)))) {
+      sockets[i].fd = MG_INVALID_SOCKET;
+    } else {
+      sockets[i].fd = FD(c);
+      if (can_read(c)) sockets[i].events |= ZSOCK_POLLIN;
+      if (can_write(c)) sockets[i].events |= ZSOCK_POLLOUT;
+      if (c->rtls.len > 0 || mg_tls_pending(c) > 0 || c->is_closing) ms = 0;
+    }
+  }
+  MG_DEBUG(("entering poll %d",i));
+  if (i > 0 && (rc = zsock_poll(sockets, i, ms)) < 0) {
+    MG_ERROR(("zsock_poll: %d %d", rc, MG_SOCK_ERR(rc)));
+  }
+  for (struct mg_connection *c = mgr->conns;  //
+       c != NULL && b < i;                    //
+       c = c->next, b++) {
+    if (FD(c) != MG_INVALID_SOCKET) {
+      c->is_readable = (sockets[b].revents & ZSOCK_POLLIN) ? 1 : 0;
+      c->is_writable = (sockets[b].revents & ZSOCK_POLLOUT) ? 1 : 0;
+      if (c->rtls.len > 0 || mg_tls_pending(c) > 0) c->is_readable = 1;
+      if ((sockets[b].revents & ZSOCK_POLLERR) ||
+          (sockets[b].revents & ZSOCK_POLLNVAL)) {
+        int sock_error;
+        socklen_t optlen = sizeof(int);
+        zsock_getsockopt(sockets[b].fd, SOL_SOCKET, SO_ERROR, &sock_error,
+                         &optlen);
+        MG_ERROR(("socket %d error (%d)", sockets[b].fd, sock_error));
+      }
+    }
   }
 #elif MG_ENABLE_EPOLL
   size_t max = 1;
@@ -8620,6 +8659,36 @@ bool mg_wakeup(struct mg_mgr *mgr, unsigned long conn_id, const void *buf,
   return false;
 }
 
+// mg_notify() event handler
+static void notifyfn(struct mg_connection *c, int ev, void *ev_data) {
+  ((void) c);
+  ((void) ev);
+  ((void) ev_data);
+  // No op
+}
+
+MG_SOCKET_TYPE mg_notify_init(struct mg_mgr *mgr) {
+  struct mg_connection *c = NULL;
+  if (mgr->evfd == MG_INVALID_SOCKET) {
+    mgr->evfd = eventfd(0, EFD_SEMAPHORE | EFD_NONBLOCK);
+    if (!(mgr->evfd >= 0)) {
+      MG_ERROR(("Cannot create eventfd"));
+    } else if ((c = mg_wrapfd(mgr, (int) mgr->evfd, notifyfn, NULL)) == NULL) {
+      MG_ERROR(("Cannot add eventfd"));
+      close(mgr->evfd);
+      mgr->evfd = MG_INVALID_SOCKET;
+    } else {
+      c->is_eventfd = 1;
+      MG_DEBUG(("%lu %p evfd %lu", c->id, c->fd, (unsigned long) mgr->evfd));
+    }
+  }
+  return mgr->evfd;
+}
+
+int mg_notify(MG_SOCKET_TYPE fd) {
+  return eventfd_write(fd, 1);
+}
+
 void mg_mgr_poll(struct mg_mgr *mgr, int ms) {
   struct mg_connection *c, *tmp;
   uint64_t now;
@@ -8636,13 +8705,17 @@ void mg_mgr_poll(struct mg_mgr *mgr, int ms) {
       long n = 0;
       mg_call(c, MG_EV_READ, &n);
     }
-    MG_VERBOSE(("%lu %c%c %c%c%c%c%c %lu %lu", c->id,
+    MG_VERBOSE(("%lu %c%c %c%c%c%c%c%c %lu %lu", c->id,
                 c->is_readable ? 'r' : '-', c->is_writable ? 'w' : '-',
                 c->is_tls ? 'T' : 't', c->is_connecting ? 'C' : 'c',
                 c->is_tls_hs ? 'H' : 'h', c->is_resolving ? 'R' : 'r',
-                c->is_closing ? 'C' : 'c', mg_tls_pending(c), c->rtls.len));
+                c->is_eventfd ? 'E' : 'e', c->is_closing ? 'C' : 'c',
+                mg_tls_pending(c), c->rtls.len));
     if (c->is_resolving || c->is_closing) {
       // Do nothing
+    } else if (c->is_eventfd && c->is_readable) {
+      uint64_t val;
+      eventfd_read(FD(c), &val);
     } else if (c->is_listening && c->is_udp == 0) {
       if (c->is_readable) accept_conn(mgr, c);
     } else if (c->is_connecting) {

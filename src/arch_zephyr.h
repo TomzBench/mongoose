@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/eventfd.h>
 #include <time.h>
 
 #define MG_PUTCHAR(x) printk("%c", x)
