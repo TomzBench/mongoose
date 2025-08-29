@@ -7930,7 +7930,6 @@ struct mg_connection *mg_sntp_connect(struct mg_mgr *mgr, const char *url,
 #ifdef MG_ENABLE_LINES
 #line 1 "src/sock.c"
 #endif
-#include <sys/eventfd.h>
 
 
 
@@ -8439,7 +8438,6 @@ static void mg_iotest(struct mg_mgr *mgr, int ms) {
       if (c->rtls.len > 0 || mg_tls_pending(c) > 0 || c->is_closing) ms = 0;
     }
   }
-  MG_DEBUG(("entering poll %d",i));
   if (i > 0 && (rc = zsock_poll(sockets, i, ms)) < 0) {
     MG_ERROR(("zsock_poll: %d %d", rc, MG_SOCK_ERR(rc)));
   }
@@ -8670,7 +8668,7 @@ static void notifyfn(struct mg_connection *c, int ev, void *ev_data) {
 MG_SOCKET_TYPE mg_notify_init(struct mg_mgr *mgr) {
   struct mg_connection *c = NULL;
   if (mgr->evfd == MG_INVALID_SOCKET) {
-    mgr->evfd = eventfd(0, EFD_SEMAPHORE | EFD_NONBLOCK);
+    mgr->evfd = eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
     if (!(mgr->evfd >= 0)) {
       MG_ERROR(("Cannot create eventfd"));
     } else if ((c = mg_wrapfd(mgr, (int) mgr->evfd, notifyfn, NULL)) == NULL) {

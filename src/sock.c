@@ -1,4 +1,3 @@
-#include <sys/eventfd.h>
 #include "config.h"
 #include "dns.h"
 #include "event.h"
